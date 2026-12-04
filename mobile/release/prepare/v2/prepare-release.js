@@ -27,6 +27,9 @@
  *   "devVersion": "0.0.1-dev",
  *   "library": {
  *     "type": "flutter" // or: "ios-oss", "android-oss", "npm", "yarn"
+ *     // ios-oss: "podspec": "Lib.podspec", or without CocoaPods "versionFile": "Sources/Constants.swift"
+ *     // with optional "versionPattern" (regex, first group is the version;
+ *     // default: sdkVersionName\s*=\s*"([^"]+)")
  *   },
  *   "files": [
  *     {
@@ -381,6 +384,26 @@ class VersionResolver {
         }
     }
 
+    iosSourceFor(library) {
+        if (library.podspec) {
+            return { filePath: library.podspec, pattern: /s\.version\s*=\s*'([^']+)'/m }
+        }
+        if (!library.versionFile) {
+            this.terminal.fail(
+                "ERROR: ios-oss library requires either 'podspec' or 'versionFile' in the library definition."
+            )
+        }
+        let pattern = /sdkVersionName\s*=\s*"([^"]+)"/m
+        if (library.versionPattern) {
+            try {
+                pattern = new RegExp(library.versionPattern, 'm')
+            } catch (error) {
+                this.terminal.fail(`ERROR: Invalid library.versionPattern: ${error.message}`)
+            }
+        }
+        return { filePath: library.versionFile, pattern }
+    }
+
     sourceFor(library) {
         switch (library.type) {
             case 'flutter':
@@ -389,7 +412,7 @@ class VersionResolver {
             case 'yarn':
                 return { filePath: 'package.json', pattern: /^\s*"version"\s*:\s*"([^\s#]+)"/m }
             case 'ios-oss':
-                return { filePath: library.podspec, pattern: /s\.version\s*=\s*'([^']+)'/m }
+                return this.iosSourceFor(library)
             case 'android-oss':
                 return {
                     filePath: library.versionFile || 'library/gradle.properties',
