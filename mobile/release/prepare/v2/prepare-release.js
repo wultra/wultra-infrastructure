@@ -26,7 +26,7 @@
  *   "scriptVersion": 2,
  *   "devVersion": "0.0.1-dev",
  *   "library": {
- *     "type": "flutter" // or: "ios-oss", "android-oss", "npm", "yarn"
+ *     "type": "flutter" // or: "ios-oss", "android-oss", "android-jfrog-maven", "npm", "yarn"
  *     // ios-oss: "podspec": "Lib.podspec", or without CocoaPods "versionFile": "Sources/Constants.swift"
  *     // with optional "versionPattern" (regex, first group is the version;
  *     // default: sdkVersionName\s*=\s*"([^"]+)")
@@ -414,6 +414,7 @@ class VersionResolver {
             case 'ios-oss':
                 return this.iosSourceFor(library)
             case 'android-oss':
+            case 'android-jfrog-maven':
                 return {
                     filePath: library.versionFile || 'library/gradle.properties',
                     pattern: /^VERSION_NAME=([\d.]+(?:-[A-Za-z0-9._-]+)?)$/m
