@@ -26,8 +26,8 @@
  *   "scriptVersion": 2,
  *   "devVersion": "0.0.1-dev",
  *   "library": {
- *     "type": "flutter" // or: "ios-oss", "android-oss", "android-jfrog-maven", "npm", "yarn"
- *     // ios-oss: "podspec": "Lib.podspec", or without CocoaPods "versionFile": "Sources/Constants.swift"
+ *     "type": "flutter" // or: "ios-oss", "ios-jfrog-swift", "android-oss", "android-jfrog-maven", "npm", "yarn"
+ *     // ios-oss / ios-jfrog-swift: "podspec": "Lib.podspec", or without CocoaPods "versionFile": "Sources/Constants.swift"
  *     // with optional "versionPattern" (regex, first group is the version;
  *     // default: sdkVersionName\s*=\s*"([^"]+)")
  *   },
@@ -390,7 +390,7 @@ class VersionResolver {
         }
         if (!library.versionFile) {
             this.terminal.fail(
-                "ERROR: ios-oss library requires either 'podspec' or 'versionFile' in the library definition."
+                `ERROR: ${library.type} library requires either 'podspec' or 'versionFile' in the library definition.`
             )
         }
         let pattern = /sdkVersionName\s*=\s*"([^"]+)"/m
@@ -412,6 +412,7 @@ class VersionResolver {
             case 'yarn':
                 return { filePath: 'package.json', pattern: /^\s*"version"\s*:\s*"([^\s#]+)"/m }
             case 'ios-oss':
+            case 'ios-jfrog-swift':
                 return this.iosSourceFor(library)
             case 'android-oss':
             case 'android-jfrog-maven':
