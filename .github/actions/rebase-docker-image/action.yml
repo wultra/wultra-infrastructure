@@ -335,9 +335,22 @@ runs:
         else
           # Single-platform image manifest (pushed by digest only before signing).
           digest_placeholder="${primary_repo}@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          source_config=$(crane config "$SOURCE_REF")
+          single_platform=$(jq -r '
+            if (.os // "") != "" and (.architecture // "") != "" then
+              .os + "/" + .architecture + (if (.variant // "") != "" then "/" + .variant else "" end)
+            else
+              ""
+            end
+          ' <<< "$source_config")
+          if [[ -z "$single_platform" ]]; then
+            echo "::error::Could not determine os/architecture from source image config ${SOURCE_REF}" >&2
+            exit 1
+          fi
           eff_old_base=$(resolve_old_base "$source_manifest" "" "")
-          echo "Rebasing single-platform image: old_base=${eff_old_base} -> new_base=${NEW_BASE}"
+          echo "Rebasing single-platform image (${single_platform}): old_base=${eff_old_base} -> new_base=${NEW_BASE}"
           primary_pushed=$(crane rebase \
+            --platform "$single_platform" \
             "$SOURCE_REF" \
             --old_base "$eff_old_base" \
             --new_base "$NEW_BASE" \
@@ -397,6 +410,21 @@ runs:
         COSIGN_PASSWORD: ${{ env.COSIGN_PASSWORD }}
         COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
         IMAGES: ${{ steps.rebase.outputs.staged_digests }}
+
+    - name: Strictly verify staged signatures and attestations before publishing tags
+      shell: bash
+      env:
+        STAGED_DIGESTS: ${{ steps.rebase.outputs.staged_digests }}
+        HAS_SBOM: ${{ inputs.has_sbom }}
+        COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
+      run: |
+        set -euo pipefail
+        for img in $STAGED_DIGESTS; do
+          cosign verify --key env://COSIGN_PUBLIC_KEY "$img" >/dev/null
+          if [[ "$HAS_SBOM" == "true" ]]; then
+            cosign verify-attestation --key env://COSIGN_PUBLIC_KEY --type=cyclonedx "$img" >/dev/null
+          fi
+        done
 
     - name: Publish verified target tags
       id: publish
