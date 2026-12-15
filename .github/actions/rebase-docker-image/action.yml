@@ -249,6 +249,21 @@ runs:
           printf '%s@%s' "$base_repo" "$base_digest"
         }
 
+        # Normalize linux/arm64/v8 -> linux/arm64 since crane rebase omits the default v8 variant.
+        normalize_platform() {
+          sed -E 's|^linux/arm64/v8$|linux/arm64|'
+        }
+
+        config_platform() {
+          jq -r '
+            if (.os // "") != "" and (.architecture // "") != "" then
+              .os + "/" + .architecture + (if (.variant // "") != "" then "/" + .variant else "" end)
+            else
+              ""
+            end
+          ' <<< "$1"
+        }
+
         source_manifest=$(crane manifest "$SOURCE_REF")
         has_manifests=$(jq -r 'has("manifests")' <<< "$source_manifest")
 
@@ -316,11 +331,7 @@ runs:
           primary_pushed="${primary_pushed##*$'\n'}"
           expected_digest="${primary_pushed##*@}"
 
-          # Verify the assembled index preserves the exact set of runnable platforms
-          # (normalize linux/arm64/v8 -> linux/arm64 since crane rebase omits the default v8 variant).
-          normalize_platform() {
-            sed -E 's|^linux/arm64/v8$|linux/arm64|'
-          }
+          # Verify the assembled index preserves the exact set of runnable platforms.
           expected_platforms=$(printf '%s\n' "${source_platforms[@]}" | normalize_platform | sort)
           actual_platforms=$(crane manifest "${primary_repo}@${expected_digest}" | jq -r '
             .manifests[]
@@ -336,13 +347,7 @@ runs:
           # Single-platform image manifest (pushed by digest only before signing).
           digest_placeholder="${primary_repo}@sha256:0000000000000000000000000000000000000000000000000000000000000000"
           source_config=$(crane config "$SOURCE_REF")
-          single_platform=$(jq -r '
-            if (.os // "") != "" and (.architecture // "") != "" then
-              .os + "/" + .architecture + (if (.variant // "") != "" then "/" + .variant else "" end)
-            else
-              ""
-            end
-          ' <<< "$source_config")
+          single_platform=$(config_platform "$source_config")
           if [[ -z "$single_platform" ]]; then
             echo "::error::Could not determine os/architecture from source image config ${SOURCE_REF}" >&2
             exit 1
@@ -357,6 +362,21 @@ runs:
             -t "$digest_placeholder")
           primary_pushed="${primary_pushed##*$'\n'}"
           expected_digest="${primary_pushed##*@}"
+
+          if [[ ! "$expected_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected digest returned by crane: '${expected_digest}'" >&2
+            exit 1
+          fi
+
+          # Verify the rebased image retains the source os/architecture (guards against a
+          # new_base pinned directly to a mismatched single-arch manifest digest).
+          expected_platform=$(printf '%s\n' "$single_platform" | normalize_platform)
+          rebased_config=$(crane config "${primary_repo}@${expected_digest}")
+          actual_platform=$(config_platform "$rebased_config" | normalize_platform)
+          if [[ "$actual_platform" != "$expected_platform" ]]; then
+            echo "::error::Rebased image platform mismatch! Expected: ${expected_platform}, got: ${actual_platform:-<unknown>}" >&2
+            exit 1
+          fi
         fi
 
         if [[ ! "$expected_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
