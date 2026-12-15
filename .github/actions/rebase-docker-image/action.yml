@@ -1,0 +1,456 @@
+name: "Rebase docker image"
+description: "Zero-recompilation multi-arch base-image rebase via crane with Cosign verification and SBOM re-attestation"
+
+inputs:
+  source_image:
+    description: "Existing published source image reference (e.g. myacr.azurecr.io/app:1.9.3_1)"
+    required: true
+  target_tags:
+    description: "Newline-separated list of target image tags to publish (e.g. myacr.azurecr.io/app:1.9.3_2)"
+    required: true
+  new_base:
+    description: "Digest-pinned new base image reference (e.g. ghcr.io/wultra/wultra-base-images:java25@sha256:...)"
+    required: true
+  old_base:
+    description: "Optional old base image reference override; when omitted, derived from OCI base-image annotations"
+    required: false
+    default: ''
+  has_sbom:
+    description: "Whether the image carries a CycloneDX SBOM attestation to extract and re-attest (true/false)"
+    required: false
+    default: 'true'
+
+outputs:
+  tags_digests:
+    description: "Space-separated list of rebased image tags with their resolved digests (<tag>@<sha256:digest>)"
+    value: ${{ steps.publish.outputs.tags_digests }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Check required tools
+      id: check-tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v cosign >/dev/null 2>&1; then
+          echo "::error::cosign is not installed. Run wultra/wultra-infrastructure/.github/actions/install-cosign first." >&2
+          exit 1
+        fi
+        if command -v crane >/dev/null 2>&1; then
+          echo "crane_installed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "crane_installed=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install crane
+      if: steps.check-tools.outputs.crane_installed != 'true'
+      uses: wultra/wultra-infrastructure/.github/actions/install-crane@develop
+
+    - name: Log in to ACR
+      if: ${{ env.ACR_REGISTRY_URL != '' && github.actor != 'dependabot[bot]' }}
+      uses: docker/login-action@v4
+      with:
+        registry: ${{ env.ACR_REGISTRY_URL }}
+        username: ${{ env.ACR_USERNAME }}
+        password: ${{ env.ACR_PASSWORD }}
+
+    - name: Extract registry host
+      if: env.DISTRIBUTION_REGISTRY_URL != '' && github.actor != 'dependabot[bot]'
+      shell: bash
+      id: extract_registry_host
+      env:
+        REGISTRY_URL: ${{ env.DISTRIBUTION_REGISTRY_URL }}
+      run: |
+        registry_host="${REGISTRY_URL%%/*}"
+        echo "registry_host=${registry_host}" >> "$GITHUB_OUTPUT"
+
+    - name: Log in to Distribution registry
+      if: env.DISTRIBUTION_REGISTRY_URL != '' && github.actor != 'dependabot[bot]'
+      uses: docker/login-action@v4
+      with:
+        registry: ${{ steps.extract_registry_host.outputs.registry_host }}
+        username: ${{ env.DISTRIBUTION_USERNAME }}
+        password: ${{ env.DISTRIBUTION_PASSWORD }}
+
+    - name: Validate inputs and check that incremental target tags are not published yet
+      shell: bash
+      env:
+        SOURCE_IMAGE: ${{ inputs.source_image }}
+        TARGET_TAGS: ${{ inputs.target_tags }}
+        NEW_BASE: ${{ inputs.new_base }}
+        HAS_SBOM: ${{ inputs.has_sbom }}
+      run: |
+        set -euo pipefail
+
+        if [[ "$HAS_SBOM" != "true" && "$HAS_SBOM" != "false" ]]; then
+          echo "::error::has_sbom must be 'true' or 'false' (got: '${HAS_SBOM}')" >&2
+          exit 1
+        fi
+
+        if [[ ! "$NEW_BASE" =~ @sha256:[0-9a-f]{64}$ ]]; then
+          echo "::error::new_base must be pinned by digest (<repo>[:<tag>]@sha256:<64-hex>): '${NEW_BASE}'" >&2
+          exit 1
+        fi
+
+        tag_count=0
+        while IFS= read -r tag; do
+          tag="${tag#"${tag%%[![:space:]]*}"}"
+          tag="${tag%"${tag##*[![:space:]]}"}"
+          [[ -z "$tag" ]] && continue
+          tag_count=$((tag_count + 1))
+
+          if [[ "$tag" == "$SOURCE_IMAGE" ]]; then
+            echo "::error::Target tag '${tag}' must differ from source_image '${SOURCE_IMAGE}'" >&2
+            exit 1
+          fi
+
+          # Incremental tags ('<version>_<N>', '<version>_<N>-<sha>') are never overwritten.
+          [[ "${tag##*:}" =~ _[0-9]+(-[0-9a-f]{40})?$ ]] || continue
+
+          if out=$(crane digest "$tag" 2>&1); then
+            echo "::error::Tag ${tag} already exists (${out}), refusing to overwrite it" >&2
+            exit 1
+          fi
+          # Fail closed: accept only positively identified manifest absence.
+          if [[ "$out" != *"MANIFEST_UNKNOWN"* && "$out" != *"manifest unknown"* ]]; then
+            echo "::error::Failed to check whether ${tag} exists: ${out}" >&2
+            exit 1
+          fi
+          echo "Tag ${tag} is not published yet"
+        done <<< "$TARGET_TAGS"
+
+        if (( tag_count == 0 )); then
+          echo "::error::target_tags must contain at least one non-empty image tag" >&2
+          exit 1
+        fi
+
+    - name: Resolve immutable source digest, verify Cosign signature, and extract SBOM
+      id: source
+      shell: bash
+      env:
+        SOURCE_IMAGE: ${{ inputs.source_image }}
+        HAS_SBOM: ${{ inputs.has_sbom }}
+        COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
+      run: |
+        set -euo pipefail
+
+        # Pin source_image by digest so verification, SBOM extraction, and rebase
+        # all operate on the exact same immutable artifact (prevents TOCTOU).
+        source_digest=$(crane digest "$SOURCE_IMAGE")
+        source_no_digest="${SOURCE_IMAGE%@*}"
+        # Strip tag if present (only after the last '/' so registry port ':' is preserved).
+        if [[ "${source_no_digest##*/}" == *:* ]]; then
+          source_repo="${source_no_digest%:*}"
+        else
+          source_repo="$source_no_digest"
+        fi
+        source_ref="${source_repo}@${source_digest}"
+        echo "Resolved source image: ${source_ref}"
+        echo "source_ref=${source_ref}" >> "$GITHUB_OUTPUT"
+
+        cosign verify --key env://COSIGN_PUBLIC_KEY "$source_ref"
+
+        if [[ "$HAS_SBOM" == "true" ]]; then
+          sbom_dir="${RUNNER_TEMP}/rebase-sbom"
+          rm -rf "$sbom_dir"
+          mkdir -p "$sbom_dir"
+
+          # Wultra CycloneDX SBOMs are application-level (Maven/Yarn) and remain valid
+          # across a base-image-only rebase.
+          attestations=$(cosign verify-attestation --key env://COSIGN_PUBLIC_KEY --type=cyclonedx "$source_ref")
+          att_count=$(printf '%s\n' "$attestations" | jq -s 'length')
+          if (( att_count == 0 )); then
+            echo "::error::No verified CycloneDX attestation found on ${source_ref}" >&2
+            exit 1
+          fi
+          if (( att_count > 1 )); then
+            echo "::warning::Found ${att_count} CycloneDX attestations on ${source_ref}; using the latest one"
+          fi
+
+          printf '%s\n' "$attestations" \
+            | jq -s '.[-1].payload | @base64d | fromjson | .predicate' \
+            > "${sbom_dir}/source.cdx.json"
+
+          if [[ ! -s "${sbom_dir}/source.cdx.json" ]] || ! jq -e 'type == "object"' "${sbom_dir}/source.cdx.json" >/dev/null; then
+            echo "::error::Extracted CycloneDX SBOM predicate is empty or not a JSON object" >&2
+            exit 1
+          fi
+          echo "Extracted verified CycloneDX SBOM predicate to ${sbom_dir}/source.cdx.json"
+        fi
+
+    - name: Rebase image layers with crane
+      id: rebase
+      shell: bash
+      env:
+        SOURCE_REF: ${{ steps.source.outputs.source_ref }}
+        TARGET_TAGS: ${{ inputs.target_tags }}
+        NEW_BASE: ${{ inputs.new_base }}
+        OLD_BASE: ${{ inputs.old_base }}
+      run: |
+        set -euo pipefail
+
+        # Parse non-empty target tags into an array.
+        target_tags=()
+        while IFS= read -r tag; do
+          tag="${tag#"${tag%%[![:space:]]*}"}"
+          tag="${tag%"${tag##*[![:space:]]}"}"
+          [[ -z "$tag" ]] && continue
+          target_tags+=("$tag")
+        done <<< "$TARGET_TAGS"
+
+        # Helper: strip tag/digest from a reference to obtain its repository.
+        ref_repo() {
+          local ref="${1%@*}"
+          if [[ "${ref##*/}" == *:* ]]; then
+            printf '%s' "${ref%:*}"
+          else
+            printf '%s' "$ref"
+          fi
+        }
+
+        primary_tag="${target_tags[0]}"
+        primary_repo=$(ref_repo "$primary_tag")
+        new_base_repo=$(ref_repo "$NEW_BASE")
+
+        # Helper: resolve effective old_base for a given manifest/descriptor if OLD_BASE is unset.
+        resolve_old_base() {
+          local manifest_json="$1"
+          local desc_digest="$2"
+          local desc_name="$3"
+
+          if [[ -n "$OLD_BASE" ]]; then
+            printf '%s' "$OLD_BASE"
+            return 0
+          fi
+
+          local base_digest base_name base_repo
+          base_digest=$(jq -r '.annotations["org.opencontainers.image.base.digest"] // ""' <<< "$manifest_json")
+          base_name=$(jq -r '.annotations["org.opencontainers.image.base.name"] // ""' <<< "$manifest_json")
+
+          if [[ -z "$base_digest" ]]; then
+            base_digest="$desc_digest"
+          fi
+          if [[ -z "$base_name" ]]; then
+            base_name="$desc_name"
+          fi
+
+          if [[ -z "$base_digest" ]]; then
+            echo "::error::Could not determine old base image digest from OCI annotations; pass the 'old_base' input explicitly" >&2
+            return 1
+          fi
+
+          if [[ -n "$base_name" ]]; then
+            base_repo=$(ref_repo "$base_name")
+          else
+            base_repo="$new_base_repo"
+          fi
+
+          printf '%s@%s' "$base_repo" "$base_digest"
+        }
+
+        source_manifest=$(crane manifest "$SOURCE_REF")
+        has_manifests=$(jq -r 'has("manifests")' <<< "$source_manifest")
+
+        if [[ "$has_manifests" == "true" ]]; then
+          # Multi-arch OCI Image Index / Docker Manifest List.
+          # BuildKit provenance attestation manifests (vnd.docker.reference.type == "attestation-manifest")
+          # attest the original base-image build and are intentionally excluded from the rebased index.
+          platform_rows=$(jq -r '
+            .manifests[]
+            | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+            | select((.platform.os // "unknown") != "unknown" and (.platform.architecture // "unknown") != "unknown")
+            | [
+                (.platform.os + "/" + .platform.architecture + (if (.platform.variant // "") != "" then "/" + .platform.variant else "" end)),
+                (.annotations["org.opencontainers.image.base.digest"] // ""),
+                (.annotations["org.opencontainers.image.base.name"] // "")
+              ]
+            | join("\u001f")
+          ' <<< "$source_manifest")
+
+          if [[ -z "$platform_rows" ]]; then
+            echo "::error::No runnable platform manifests found in source index ${SOURCE_REF}" >&2
+            exit 1
+          fi
+
+          source_platforms=()
+          rebased_manifests=()
+          # Passing a digest-form -t target causes crane rebase to push by computed digest only
+          # (no throwaway intermediate tags) and print <repo>@sha256:<new_digest>.
+          digest_placeholder="${primary_repo}@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+          while IFS=$'\x1f' read -r platform desc_base_digest desc_base_name; do
+            [[ -z "$platform" ]] && continue
+            source_platforms+=("$platform")
+
+            plat_manifest=$(crane manifest --platform "$platform" "$SOURCE_REF")
+            eff_old_base=$(resolve_old_base "$plat_manifest" "$desc_base_digest" "$desc_base_name")
+            echo "Rebasing ${platform}: old_base=${eff_old_base} -> new_base=${NEW_BASE}"
+
+            rebased_ref=$(crane rebase \
+              --platform "$platform" \
+              "$SOURCE_REF" \
+              --old_base "$eff_old_base" \
+              --new_base "$NEW_BASE" \
+              -t "$digest_placeholder")
+            rebased_ref="${rebased_ref##*$'\n'}"
+            echo "  -> ${rebased_ref}"
+            rebased_manifests+=("$rebased_ref")
+          done <<< "$platform_rows"
+
+          append_args=()
+          for ref in "${rebased_manifests[@]}"; do
+            append_args+=(-m "$ref")
+          done
+
+          # Push an empty OCI index by digest (no tag) so crane index append pushes the assembled
+          # multi-arch index purely by its computed digest before validation and signing.
+          empty_dir=$(mktemp -d)
+          trap 'rm -rf "$empty_dir"' EXIT
+          printf '%s' '{"imageLayoutVersion":"1.0.0"}' > "${empty_dir}/oci-layout"
+          printf '%s' '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}' > "${empty_dir}/index.json"
+          empty_digest="sha256:$(sha256sum "${empty_dir}/index.json" | awk '{print $1}')"
+          crane push --index "$empty_dir" "${primary_repo}@${empty_digest}" >/dev/null
+
+          primary_pushed=$(crane index append "${primary_repo}@${empty_digest}" "${append_args[@]}")
+          primary_pushed="${primary_pushed##*$'\n'}"
+          expected_digest="${primary_pushed##*@}"
+
+          # Verify the assembled index preserves the exact set of runnable platforms
+          # (normalize linux/arm64/v8 -> linux/arm64 since crane rebase omits the default v8 variant).
+          normalize_platform() {
+            sed -E 's|^linux/arm64/v8$|linux/arm64|'
+          }
+          expected_platforms=$(printf '%s\n' "${source_platforms[@]}" | normalize_platform | sort)
+          actual_platforms=$(crane manifest "${primary_repo}@${expected_digest}" | jq -r '
+            .manifests[]
+            | select((.platform.os // "unknown") != "unknown" and (.platform.architecture // "unknown") != "unknown")
+            | .platform.os + "/" + .platform.architecture + (if (.platform.variant // "") != "" then "/" + .platform.variant else "" end)
+          ' | normalize_platform | sort)
+
+          if [[ "$actual_platforms" != "$expected_platforms" ]]; then
+            echo "::error::Rebased index platforms mismatch! Expected: [${expected_platforms//$'\n'/, }], got: [${actual_platforms//$'\n'/, }]" >&2
+            exit 1
+          fi
+        else
+          # Single-platform image manifest (pushed by digest only before signing).
+          digest_placeholder="${primary_repo}@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          eff_old_base=$(resolve_old_base "$source_manifest" "" "")
+          echo "Rebasing single-platform image: old_base=${eff_old_base} -> new_base=${NEW_BASE}"
+          primary_pushed=$(crane rebase \
+            "$SOURCE_REF" \
+            --old_base "$eff_old_base" \
+            --new_base "$NEW_BASE" \
+            -t "$digest_placeholder")
+          primary_pushed="${primary_pushed##*$'\n'}"
+          expected_digest="${primary_pushed##*@}"
+        fi
+
+        if [[ ! "$expected_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "::error::Unexpected digest returned by crane: '${expected_digest}'" >&2
+          exit 1
+        fi
+
+        immutable_primary="${primary_repo}@${expected_digest}"
+        echo "Staged rebased digest: ${immutable_primary}"
+
+        # Stage by digest in each distinct destination repository so signing/attestation
+        # completes before any release tag is exposed.
+        seen_repos=("$primary_repo")
+        staged_digests="${immutable_primary}"
+        for tag in "${target_tags[@]}"; do
+          tag_repo=$(ref_repo "$tag")
+          already_seen=false
+          for r in "${seen_repos[@]}"; do
+            if [[ "$r" == "$tag_repo" ]]; then
+              already_seen=true
+              break
+            fi
+          done
+          if [[ "$already_seen" == "false" ]]; then
+            seen_repos+=("$tag_repo")
+            crane copy "$immutable_primary" "${tag_repo}@${expected_digest}"
+            staged_digests+=" ${tag_repo}@${expected_digest}"
+          fi
+        done
+
+        echo "expected_digest=${expected_digest}" >> "$GITHUB_OUTPUT"
+        echo "staged_digests=${staged_digests}" >> "$GITHUB_OUTPUT"
+        echo "Staged digests for signing: ${staged_digests}"
+
+    - name: Re-attest rebased images with verified CycloneDX SBOM
+      if: ${{ inputs.has_sbom == 'true' }}
+      uses: wultra/wultra-infrastructure/.github/actions/attest-images@develop
+      with:
+        COSIGN_PRIVATE_KEY: ${{ env.COSIGN_PRIVATE_KEY }}
+        COSIGN_PASSWORD: ${{ env.COSIGN_PASSWORD }}
+        COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
+        IMAGES: ${{ steps.rebase.outputs.staged_digests }}
+        INPUT_FILES_PATH: '${{ runner.temp }}/rebase-sbom/'
+        INPUT_FILES: '/sbom/source.cdx.json'
+
+    - name: Sign rebased images without SBOM
+      if: ${{ inputs.has_sbom == 'false' }}
+      uses: wultra/wultra-infrastructure/.github/actions/sign-images@develop
+      with:
+        COSIGN_PRIVATE_KEY: ${{ env.COSIGN_PRIVATE_KEY }}
+        COSIGN_PASSWORD: ${{ env.COSIGN_PASSWORD }}
+        COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
+        IMAGES: ${{ steps.rebase.outputs.staged_digests }}
+
+    - name: Publish verified target tags
+      id: publish
+      shell: bash
+      env:
+        TARGET_TAGS: ${{ inputs.target_tags }}
+        EXPECTED_DIGEST: ${{ steps.rebase.outputs.expected_digest }}
+      run: |
+        set -euo pipefail
+
+        ref_repo() {
+          local ref="${1%@*}"
+          if [[ "${ref##*/}" == *:* ]]; then
+            printf '%s' "${ref%:*}"
+          else
+            printf '%s' "$ref"
+          fi
+        }
+
+        tags_digests=""
+        while IFS= read -r tag; do
+          tag="${tag#"${tag%%[![:space:]]*}"}"
+          tag="${tag%"${tag##*[![:space:]]}"}"
+          [[ -z "$tag" ]] && continue
+
+          # Re-check incremental tag absence immediately before publishing.
+          if [[ "${tag##*:}" =~ _[0-9]+(-[0-9a-f]{40})?$ ]]; then
+            if out=$(crane digest "$tag" 2>&1); then
+              echo "::error::Tag ${tag} already exists (${out}), refusing to overwrite it" >&2
+              exit 1
+            fi
+            if [[ "$out" != *"MANIFEST_UNKNOWN"* && "$out" != *"manifest unknown"* ]]; then
+              echo "::error::Failed to re-check whether ${tag} exists: ${out}" >&2
+              exit 1
+            fi
+          fi
+
+          tag_repo=$(ref_repo "$tag")
+          tag_name="${tag##*:}"
+          crane tag "${tag_repo}@${EXPECTED_DIGEST}" "$tag_name"
+
+          resolved_digest=$(crane digest "$tag")
+          if [[ "$resolved_digest" != "$EXPECTED_DIGEST" ]]; then
+            echo "::error::Digest mismatch for ${tag}: expected ${EXPECTED_DIGEST}, got ${resolved_digest}" >&2
+            exit 1
+          fi
+          tags_digests+="${tag}@${EXPECTED_DIGEST} "
+        done <<< "$TARGET_TAGS"
+
+        tags_digests="${tags_digests% }"
+        echo "tags_digests=${tags_digests}" >> "$GITHUB_OUTPUT"
+        echo "Published tags_digests: ${tags_digests}"
+
+    - name: Clean up temporary SBOM directory
+      if: always() && inputs.has_sbom == 'true'
+      shell: bash
+      run: rm -rf "${RUNNER_TEMP}/rebase-sbom"
