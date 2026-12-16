@@ -184,7 +184,7 @@ cmd_stage() {
     # Seed an empty OCI index by digest so crane index append pushes purely by digest before signing.
     local empty_dir empty_digest primary_pushed
     empty_dir=$(mktemp -d)
-    trap 'rm -rf "$empty_dir"' EXIT
+    trap "rm -rf -- $(printf '%q' "$empty_dir")" EXIT
     printf '%s' '{"imageLayoutVersion":"1.0.0"}' > "${empty_dir}/oci-layout"
     printf '%s' '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}' > "${empty_dir}/index.json"
     empty_digest="sha256:$(sha256sum "${empty_dir}/index.json" | awk '{print $1}')"
