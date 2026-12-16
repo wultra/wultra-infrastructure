@@ -79,6 +79,14 @@ runs:
         COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
       run: '"${GITHUB_ACTION_PATH}/rebase.sh" stage'
 
+    - name: Sign rebased images with a key
+      uses: wultra/wultra-infrastructure/.github/actions/sign-images@develop
+      with:
+        COSIGN_PRIVATE_KEY: ${{ env.COSIGN_PRIVATE_KEY }}
+        COSIGN_PASSWORD: ${{ env.COSIGN_PASSWORD }}
+        COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
+        IMAGES: ${{ steps.stage.outputs.staged_digests }}
+
     - name: Re-attest rebased images with verified CycloneDX SBOM
       if: ${{ inputs.has_sbom == 'true' }}
       uses: wultra/wultra-infrastructure/.github/actions/attest-images@develop
@@ -89,15 +97,6 @@ runs:
         IMAGES: ${{ steps.stage.outputs.staged_digests }}
         INPUT_FILES_PATH: '${{ runner.temp }}/rebase-sbom/'
         INPUT_FILES: '/sbom/source.cdx.json'
-
-    - name: Sign rebased images without SBOM
-      if: ${{ inputs.has_sbom == 'false' }}
-      uses: wultra/wultra-infrastructure/.github/actions/sign-images@develop
-      with:
-        COSIGN_PRIVATE_KEY: ${{ env.COSIGN_PRIVATE_KEY }}
-        COSIGN_PASSWORD: ${{ env.COSIGN_PASSWORD }}
-        COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
-        IMAGES: ${{ steps.stage.outputs.staged_digests }}
 
     - name: Verify staged signatures and publish target tags
       id: publish
