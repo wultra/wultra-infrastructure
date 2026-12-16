@@ -1,0 +1,116 @@
+name: "Rebase docker image"
+description: "Zero-recompilation multi-arch base-image rebase via crane with Cosign verification and SBOM re-attestation"
+
+inputs:
+  source_image:
+    description: "Existing published source image reference (e.g. myacr.azurecr.io/app:1.9.3_1)"
+    required: true
+  target_tags:
+    description: "Newline-separated list of target image tags to publish (e.g. myacr.azurecr.io/app:1.9.3_2)"
+    required: true
+  new_base:
+    description: "Digest-pinned new base image reference (e.g. ghcr.io/wultra/wultra-base-images:java25@sha256:...)"
+    required: true
+  old_base:
+    description: "Optional old base image reference override; when omitted, derived from OCI base-image annotations"
+    required: false
+    default: ''
+  has_sbom:
+    description: "Whether the image carries a CycloneDX SBOM attestation to extract and re-attest (true/false)"
+    required: false
+    default: 'true'
+
+outputs:
+  tags_digests:
+    description: "Space-separated list of rebased image tags with their resolved digests (<tag>@<sha256:digest>)"
+    value: ${{ steps.publish.outputs.tags_digests }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Check required tools
+      id: check-tools
+      shell: bash
+      run: |
+        echo "cosign_installed=$(command -v cosign >/dev/null 2>&1 && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        echo "crane_installed=$(command -v crane >/dev/null 2>&1 && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+    - name: Install Cosign
+      if: steps.check-tools.outputs.cosign_installed != 'true'
+      uses: wultra/wultra-infrastructure/.github/actions/install-cosign@develop
+
+    - name: Install crane
+      if: steps.check-tools.outputs.crane_installed != 'true'
+      uses: wultra/wultra-infrastructure/.github/actions/install-crane@develop
+
+    - name: Log in to ACR
+      if: ${{ env.ACR_REGISTRY_URL != '' && github.actor != 'dependabot[bot]' }}
+      uses: docker/login-action@v4
+      with:
+        registry: ${{ env.ACR_REGISTRY_URL }}
+        username: ${{ env.ACR_USERNAME }}
+        password: ${{ env.ACR_PASSWORD }}
+
+    - name: Extract registry host
+      if: env.DISTRIBUTION_REGISTRY_URL != '' && github.actor != 'dependabot[bot]'
+      id: extract_registry_host
+      shell: bash
+      env:
+        REGISTRY_URL: ${{ env.DISTRIBUTION_REGISTRY_URL }}
+      run: echo "registry_host=${REGISTRY_URL%%/*}" >> "$GITHUB_OUTPUT"
+
+    - name: Log in to Distribution registry
+      if: env.DISTRIBUTION_REGISTRY_URL != '' && github.actor != 'dependabot[bot]'
+      uses: docker/login-action@v4
+      with:
+        registry: ${{ steps.extract_registry_host.outputs.registry_host }}
+        username: ${{ env.DISTRIBUTION_USERNAME }}
+        password: ${{ env.DISTRIBUTION_PASSWORD }}
+
+    - name: Verify source, rebase layers, and stage by digest
+      id: stage
+      shell: bash
+      env:
+        SOURCE_IMAGE: ${{ inputs.source_image }}
+        TARGET_TAGS: ${{ inputs.target_tags }}
+        NEW_BASE: ${{ inputs.new_base }}
+        OLD_BASE: ${{ inputs.old_base }}
+        HAS_SBOM: ${{ inputs.has_sbom }}
+        COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
+      run: '"${GITHUB_ACTION_PATH}/rebase.sh" stage'
+
+    - name: Re-attest rebased images with verified CycloneDX SBOM
+      if: ${{ inputs.has_sbom == 'true' }}
+      uses: wultra/wultra-infrastructure/.github/actions/attest-images@develop
+      with:
+        COSIGN_PRIVATE_KEY: ${{ env.COSIGN_PRIVATE_KEY }}
+        COSIGN_PASSWORD: ${{ env.COSIGN_PASSWORD }}
+        COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
+        IMAGES: ${{ steps.stage.outputs.staged_digests }}
+        INPUT_FILES_PATH: '${{ runner.temp }}/rebase-sbom/'
+        INPUT_FILES: '/sbom/source.cdx.json'
+
+    - name: Sign rebased images without SBOM
+      if: ${{ inputs.has_sbom == 'false' }}
+      uses: wultra/wultra-infrastructure/.github/actions/sign-images@develop
+      with:
+        COSIGN_PRIVATE_KEY: ${{ env.COSIGN_PRIVATE_KEY }}
+        COSIGN_PASSWORD: ${{ env.COSIGN_PASSWORD }}
+        COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
+        IMAGES: ${{ steps.stage.outputs.staged_digests }}
+
+    - name: Verify staged signatures and publish target tags
+      id: publish
+      shell: bash
+      env:
+        TARGET_TAGS: ${{ inputs.target_tags }}
+        EXPECTED_DIGEST: ${{ steps.stage.outputs.expected_digest }}
+        STAGED_DIGESTS: ${{ steps.stage.outputs.staged_digests }}
+        HAS_SBOM: ${{ inputs.has_sbom }}
+        COSIGN_PUBLIC_KEY: ${{ env.COSIGN_PUBLIC_KEY }}
+      run: '"${GITHUB_ACTION_PATH}/rebase.sh" publish'
+
+    - name: Clean up temporary SBOM directory
+      if: always() && inputs.has_sbom == 'true'
+      shell: bash
+      run: rm -rf "${RUNNER_TEMP}/rebase-sbom"
