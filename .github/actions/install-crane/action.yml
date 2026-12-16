@@ -1,0 +1,31 @@
+name: "Install crane"
+description: "Install pinned go-containerregistry crane binary with SHA-256 verification"
+
+inputs:
+  crane_version:
+    description: "go-containerregistry release tag to install"
+    required: false
+    default: 'v0.22.1'
+  sha256_amd64:
+    description: "Expected SHA-256 checksum for go-containerregistry_Linux_x86_64.tar.gz"
+    required: false
+    default: '0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0'
+  sha256_arm64:
+    description: "Expected SHA-256 checksum for go-containerregistry_Linux_arm64.tar.gz"
+    required: false
+    default: '898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110'
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download, verify, and install crane
+      shell: bash
+      env:
+        CRANE_VERSION: ${{ inputs.crane_version }}
+        SHA256_AMD64: ${{ inputs.sha256_amd64 }}
+        SHA256_ARM64: ${{ inputs.sha256_arm64 }}
+      run: '"${{ github.action_path }}/install.sh"'
+
+    - name: Check crane version
+      shell: bash
+      run: crane version

@@ -19,6 +19,11 @@ inputs:
     required: false
     default: 'true'
 
+outputs:
+  tags_digests:
+    description: "Space-separated list of pushed image tags with their resolved digests (<tag>@<sha256:digest>)"
+    value: ${{ steps.digests.outputs.tags_digests }}
+
 runs:
   using: "composite"
   steps:
@@ -102,6 +107,7 @@ runs:
         }
 
         tags_digests=$(resolve_tags "${{ inputs.tags }}")
+        tags_digests="${tags_digests% }"
 
         echo "tags_digests=${tags_digests}" >> "$GITHUB_OUTPUT"
     - name: Show results from outputs
