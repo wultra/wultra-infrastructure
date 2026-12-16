@@ -6,7 +6,7 @@ inputs:
     description: "Existing published source image reference (e.g. myacr.azurecr.io/app:1.9.3_1)"
     required: true
   target_tags:
-    description: "Newline-separated list of target image tags to publish (e.g. myacr.azurecr.io/app:1.9.3_2)"
+    description: "Newline-separated list of target image tags to publish (e.g. myacr.azurecr.io/app:1.9.3_2). Incremental tag overwrite checks are best-effort; callers must serialize concurrent runs targeting the same tags (e.g. via workflow concurrency) or enable registry-side tag immutability."
     required: true
   new_base:
     description: "Digest-pinned new base image reference (e.g. ghcr.io/wultra/wultra-base-images:java25@sha256:...)"

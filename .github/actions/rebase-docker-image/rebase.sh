@@ -31,6 +31,8 @@ config_platform() {
 
 # Incremental tags ('<version>_<N>', '<version>_<N>-<sha>') are never overwritten.
 # Fail closed: accept only positively identified manifest absence.
+# Note: OCI tag check + crane tag is not atomic; callers must serialize concurrent
+# runs for the same target tags (e.g. via workflow concurrency) or enable registry tag immutability.
 assert_incremental_tag_absent() {
   local tag="$1" out
   [[ "${tag##*:}" =~ _[0-9]+(-[0-9a-f]{40})?$ ]] || return 0
