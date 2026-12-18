@@ -79,7 +79,8 @@ for tag in "${target_tags[@]}"; do
     echo "::error::Tag ${tag} already exists (${out}), refusing to overwrite it" >&2
     exit 1
   fi
-  if [[ "$out" != *"MANIFEST_UNKNOWN"* && "$out" != *"manifest unknown"* ]]; then
+  if [[ "$out" != *"MANIFEST_UNKNOWN"* && "$out" != *"manifest unknown"* \
+     && "$out" != *"NAME_UNKNOWN"* && "$out" != *"name unknown"* ]]; then
     echo "::error::Failed to check whether ${tag} exists: ${out}" >&2
     exit 1
   fi
